@@ -104,6 +104,15 @@ export default function GameRecordWizard({
     });
     const loadExisting = async () => {
       if (mode !== "admin") {
+        // 局制默认取比赛本身（赛程生成时默认 BO1），不能沿用 useState 的 BO3：
+        // 否则裁判会把 BO1 的比赛按 BO3 申报，审核时被后端按 BO1 规则驳回。
+        try {
+          const res = await matchApi.detail(matchId);
+          const gpm = res.data?.data?.gamesPerMatch;
+          if (gpm === 1 || gpm === 3 || gpm === 5) setBoType(gpm);
+        } catch {
+          // 取不到就沿用默认值，不阻塞申报
+        }
         // 新建申报（无 initialPayload）：停在步骤 1 让裁判选 BO
         if (!initialPayload) {
           return;
@@ -752,6 +761,9 @@ export default function GameRecordWizard({
               {mode === "submission" ? "确认总比分并提交申报（管理员审核后生效）"
                 : mode === "review" ? "审核确认：核对/修正总比分后写入赛果"
                 : "所有小局已记录完成，请输入总比分以完结比赛"}
+            </p>
+            <p className="text-xs text-zinc-500">
+              本场按 BO{boType} 校验：一方先到 {Math.floor(boType / 2) + 1} 胜
             </p>
             <div className="flex items-center gap-3">
               <div className="flex-1 text-center">

@@ -424,3 +424,23 @@ https://www.bilibili.com/blackboard/live/live-activity-player.html?cid={roomId}&
 
 `REJECTED` / `DELETED` / `REVOKED` / `SUPERSEDED` 都要能看到表单，`PENDING` 要给"审核中"提示。
 
+
+
+### 23. 赛程默认 BO1，申报可选 BO3：审核时被旧局制卡死
+
+**症状**：裁判按 BO3 申报 0:2 → 管理员点「通过并写入赛果」→ 报
+`无效总比分：BO1 需一方达到 1 胜（例如 1-0 或 0-1）`，怎么改都过不去。
+关键识别点：报错里的 BO 数和申报单上的 **不一致**（列表显示 `BO3 · 3 局`，报错却说 BO1）。
+
+**根因**：`TournamentMatch.gamesPerMatch` 默认值是 `1`（BO1），赛程生成、轮空晋级等
+所有 `TournamentMatch.builder()` 都没显式设置它。而 `MatchService.applyResultPayload()`
+原先只在 `gamesPerMatch == null` 时才写入申报的 boType —— 这个分支永远进不去，
+于是 `finalizeMatch()` 拿 `match.getGamesPerMatch() == 1` 去校验 0:2，必然失败。
+
+**规则**：`gamesPerMatch` 是「本场几局制」的唯一口径，必须以申报/审核确认的 boType 覆盖；
+小局数量不一致时补齐占位（已录数据的局不重建，超出局制的空白占位局删除）。
+`finalizeMatch()` 只能认 `match.getGamesPerMatch()`，不要改成从请求体读 ——
+admin 直接完结走的是另一条路径，没有 boType 可读。
+
+**前端配套**：裁判申报页的 BO 默认值必须取自 `match.gamesPerMatch`，
+不能沿用 `useState(3)` 的硬编码 BO3，否则 BO1 的比赛会被按 BO3 申报。

@@ -190,14 +190,32 @@ public class MatchService {
                                    List<Map<String, Object>> games) {
         TournamentMatch match = getMatch(matchId);
 
-        // 首次落库：写入 BO 并创建空小局占位（已有小局则不重建，避免覆盖历史数据）
-        if (match.getGamesPerMatch() == null) {
+        // 局制以本次申报/审核确认的 BO 为准。
+        // 赛程生成时 gamesPerMatch 默认就是 1（BO1，见 TournamentMatch.gamesPerMatch），
+        // 若只在新比赛时写入，BO3/BO5 的申报会被这个旧值挡住：
+        // finalizeMatch 按 match.getGamesPerMatch() 校验，就会报
+        // 「无效总比分：BO1 需一方达到 1 胜」，审核永远无法通过。
+        if (match.getGamesPerMatch() == null || !match.getGamesPerMatch().equals(boType)) {
             match.setGamesPerMatch(boType);
-            for (int i = 1; i <= boType; i++) {
+            matchRepository.save(match);
+        }
+
+        // 补齐 1..boType 的小局占位（已存在的局一律不重建，避免覆盖历史数据）
+        for (int i = 1; i <= boType; i++) {
+            if (gameRecordRepository.findByMatchIdAndGameNumber(matchId, i).isEmpty()) {
                 gameRecordRepository.save(GameRecord.builder()
                         .matchId(matchId).gameNumber(i).status("PENDING").build());
             }
-            matchRepository.save(match);
+        }
+
+        // 清理超出新局制且完全空白的占位局（有比分/截图/选手数据的一律保留）
+        for (GameRecord g : gameRecordRepository.findByMatchIdOrderByGameNumberAsc(matchId)) {
+            if (g.getGameNumber() != null && g.getGameNumber() > boType
+                    && g.getTeam1Score() == null && g.getTeam2Score() == null
+                    && g.getScreenshotPath() == null
+                    && playerGameStatRepository.findByGameId(g.getId()).isEmpty()) {
+                gameRecordRepository.delete(g);
+            }
         }
 
         // 按申报内容逐局写入（覆盖该局比分/截图/选手数据）
