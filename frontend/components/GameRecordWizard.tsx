@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import GameStatsTable, { PlayerStatEntry, StatColumnDef } from "./GameStatsTable";
 import { matchApi, teamApi } from "@/lib/api";
+import { compressDataUrl } from "@/lib/image";
 import { useConfirm } from "./DialogProvider";
 
 // Column definitions for player stats table
@@ -16,11 +17,29 @@ const DEFAULT_STAT_COLUMNS: StatColumnDef[] = [
   { key: "firstBlood", label: "首杀", editable: true, type: "number" },
 ];
 
+/**
+ * 上传失败时给一句能照着做的提示。
+ * axios 超时 / 网络中断时 err.response 为空，原始代码只会落回「提交失败」，
+ * 用户完全看不出是网慢还是服务端拒绝——这里把三种情况拆开。
+ */
+function describeUploadError(err: any, fallback: string): string {
+  const msg = err?.response?.data?.message;
+  if (msg) return msg;
+  const status = err?.response?.status;
+  if (status === 413) return "截图太大，服务器拒绝接收（单次上传上限 20MB），请减少截图张数后重试";
+  if (status) return fallback + "（HTTP " + status + "）";
+  if (err?.code === "ECONNABORTED" || err?.code === "ETIMEDOUT") {
+    return "上传超时：截图较多时首次提交会比较慢，请换到稳定网络后重试";
+  }
+  return "上传中断，请检查网络后重试（截图不会丢失，可直接再点一次提交）";
+}
+
 interface GameData {
   gameIndex: number;        // 0-based
   gameId?: number;          // set after init
   screenshotFile?: File;
-  screenshotBase64?: string;
+  screenshotBase64?: string; // 原图 data URL：预览与 OCR 用
+  screenshotUpload?: string; // 压缩后的 data URL：真正随申报上传的那一份
   ocrResult?: PlayerStatEntry[];
   editedStats: PlayerStatEntry[];
   team1Score: number | null;
@@ -45,6 +64,12 @@ interface GameRecordWizardProps {
   mode?: "admin" | "submission" | "review";
   /** 申报/审核模式：已有申报的完整 payload（含 games[]） */
   initialPayload?: any;
+  /**
+   * 本场局制（取赛事数据的 match.gamesPerMatch）。非 admin 模式必须由父组件传入：
+   * 队长/裁判没有 ADMIN 角色，调 /api/admin/matches/{id}/detail 只会拿到 403，
+   * 拿不到局制就会永远退回硬编码的 BO3，把 BO1 的比赛按 BO3 申报。
+   */
+  defaultBoType?: number;
   /** 提交申报/审核通过：把完整 payload 交给父组件（submission/review 模式） */
   onSubmitPayload?: (payload: any) => Promise<void>;
 }
@@ -54,6 +79,7 @@ export default function GameRecordWizard({
   variant = "modal",
   mode = "admin",
   initialPayload,
+  defaultBoType,
   onSubmitPayload,
 }: GameRecordWizardProps) {
   const isPage = variant === "page";
@@ -105,13 +131,18 @@ export default function GameRecordWizard({
     const loadExisting = async () => {
       if (mode !== "admin") {
         // 局制默认取比赛本身（赛程生成时默认 BO1），不能沿用 useState 的 BO3：
-        // 否则裁判会把 BO1 的比赛按 BO3 申报，审核时被后端按 BO1 规则驳回。
-        try {
-          const res = await matchApi.detail(matchId);
-          const gpm = res.data?.data?.gamesPerMatch;
-          if (gpm === 1 || gpm === 3 || gpm === 5) setBoType(gpm);
-        } catch {
-          // 取不到就沿用默认值，不阻塞申报
+        // 否则队长会把 BO1 的比赛按 BO3 申报，审核时被后端按 BO1 规则驳回。
+        // 优先用父组件从赛事数据里带下来的 gamesPerMatch——非管理员调不了 /admin/matches。
+        if (defaultBoType === 1 || defaultBoType === 3 || defaultBoType === 5) {
+          setBoType(defaultBoType);
+        } else {
+          try {
+            const res = await matchApi.detail(matchId);
+            const gpm = res.data?.data?.gamesPerMatch;
+            if (gpm === 1 || gpm === 3 || gpm === 5) setBoType(gpm);
+          } catch {
+            // 取不到就沿用默认值，不阻塞申报
+          }
         }
         // 新建申报（无 initialPayload）：停在步骤 1 让裁判选 BO
         if (!initialPayload) {
@@ -295,8 +326,22 @@ export default function GameRecordWizard({
       // Set screenshotBase64 in state
       setGames(prev => {
         const g = [...prev];
-        g[curIdx] = { ...g[curIdx], screenshotBase64: dataUrl, screenshotPath: undefined };
+        // 换图时必须清掉上一张的压缩结果：否则压缩还没跑完就点提交，
+        // 会拿旧图配新比分。清空后回退到新原图，体积由提交前的 15MB 校验兜底。
+        g[curIdx] = { ...g[curIdx], screenshotBase64: dataUrl, screenshotPath: undefined, screenshotUpload: undefined };
         return g;
+      });
+
+      // 另外压一份专供上传：OCR 继续用原图保证识别率，申报只发压缩图。
+      // 回写前比对 dataUrl，避免用户中途删除/替换截图时把旧图写回。
+      compressDataUrl(dataUrl, file.type).then((compressed) => {
+        setGames(prev => {
+          const cur = prev[curIdx];
+          if (!cur || cur.screenshotBase64 !== dataUrl) return prev;
+          const g = [...prev];
+          g[curIdx] = { ...g[curIdx], screenshotUpload: compressed };
+          return g;
+        });
       });
 
       // Call OCR（60 秒超时；失败时回落为空白表，裁判仍可手动录入）
@@ -403,7 +448,7 @@ export default function GameRecordWizard({
     setError("");
     try {
       await matchApi.recordGame(matchId, activeGame.gameId!, {
-        screenshotBase64: activeGame.screenshotBase64,
+        screenshotBase64: activeGame.screenshotUpload || activeGame.screenshotBase64,
         team1Score: activeGame.team1Score,
         team2Score: activeGame.team2Score,
         playerStats: activeGame.editedStats.map(s => ({
@@ -418,7 +463,7 @@ export default function GameRecordWizard({
       updated[currentGameIdx] = { ...updated[currentGameIdx], saved: true };
       setGames(updated);
     } catch (err: any) {
-      setError(err.response?.data?.message || "Failed to save game");
+      setError(describeUploadError(err, "保存小局失败"));
     } finally {
       setLoading(false);
     }
@@ -436,7 +481,8 @@ export default function GameRecordWizard({
       team1Score: g.team1Score,
       team2Score: g.team2Score,
       screenshotPath: g.screenshotPath,
-      screenshotBase64: g.screenshotBase64 || undefined,
+      // 优先发压缩图，压不出来（或还没压完）才退回原图
+      screenshotBase64: g.screenshotUpload || g.screenshotBase64 || undefined,
       playerStats: (g.editedStats || []).map(s => ({
         userId: s.userId || null,
         playerName: s.playerName,
@@ -456,6 +502,15 @@ export default function GameRecordWizard({
       setError("总比分无效：BO" + boType + " 需一方达到 " + needed + " 胜（例如 " + needed + "-0 或 " + needed + "-" + (needed - 1) + "）");
       return;
     }
+    // nginx 单请求上限 20MB（default.conf 与 https.conf 都写的 20m）。压缩失手时提前拦，
+    // 否则会被 413 打回、响应体是 HTML，用户只看得到「提交失败」。
+    if (mode !== "admin") {
+      const payloadSize = JSON.stringify(buildPayload()).length;
+      if (payloadSize > 15 * 1024 * 1024) {
+        setError("本次提交的截图总量约 " + Math.ceil(payloadSize / 1024 / 1024) + "MB，超过服务器 20MB 上限。请压缩截图后重试");
+        return;
+      }
+    }
     setLoading(true);
     setError("");
     try {
@@ -468,7 +523,7 @@ export default function GameRecordWizard({
       }
       onClose();
     } catch (err: any) {
-      setError(err.response?.data?.message || "提交失败");
+      setError(describeUploadError(err, "提交失败"));
     } finally {
       setLoading(false);
     }
@@ -616,7 +671,7 @@ export default function GameRecordWizard({
                               className="text-xs text-blue-400 hover:underline">重新上传</button>
                             <button onClick={() => {
                               const updated = [...games];
-                              updated[currentGameIdx] = { ...updated[currentGameIdx], screenshotFile: undefined, screenshotBase64: undefined, screenshotPath: undefined, ocrResult: undefined, editedStats: [], hasImg: undefined };
+                              updated[currentGameIdx] = { ...updated[currentGameIdx], screenshotFile: undefined, screenshotBase64: undefined, screenshotUpload: undefined, screenshotPath: undefined, ocrResult: undefined, editedStats: [], hasImg: undefined };
                               setGames(updated);
                             }} className="text-xs text-red-400 hover:underline">删除</button>
                           </div>
