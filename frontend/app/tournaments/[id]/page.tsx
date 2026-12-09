@@ -606,6 +606,7 @@ export default function TournamentDetailPage() {
           team2Id={submitMatch.team2Id}
           team1Name={submitMatch.team1Name || "队伍1"}
           team2Name={submitMatch.team2Name || "队伍2"}
+          defaultBoType={submitMatch.gamesPerMatch}
           onClose={() => setSubmitMatch(null)}
           onComplete={(m) => { setMsg(m); setSubmitMatch(null); }}
           onSubmitPayload={async (payload) => {

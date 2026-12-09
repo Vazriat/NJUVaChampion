@@ -444,3 +444,33 @@ admin 直接完结走的是另一条路径，没有 boType 可读。
 
 **前端配套**：裁判申报页的 BO 默认值必须取自 `match.gamesPerMatch`，
 不能沿用 `useState(3)` 的硬编码 BO3，否则 BO1 的比赛会被按 BO3 申报。
+取数不能走 `matchApi.detail()`（那是 `/api/admin/matches/**`，队长和裁判一律 403），
+要由父页面把 `gamesPerMatch` 通过 `defaultBoType` 传进 `GameRecordWizard`。
+
+
+### 24. 带图上传的接口必须单独放宽超时并压缩，否则只显示「提交失败」
+
+**症状**：队长点「提交申报」直接弹 `提交失败`，且拿不到任何业务原因。
+关键识别点：这句是前端兜底文案，不是后端 `Result.message` —— 说明 `err.response`
+为空（超时/断网），或响应体根本不是 JSON（413 返回的是 nginx 的 HTML）。
+
+**根因**：`lib/api.ts` 里 axios 全局超时 **10 秒**；而赛果申报把「全部小局的截图 base64」
+拼在同一个 body 里一次 POST（`resultSubmissionApi.create`），三张手机原图转 base64 就是 10–20MB：
+
+- 4G 上传 10 秒传不完 → `ECONNABORTED`，`err.response` 为 undefined
+- 超过 nginx `client_max_body_size 20m` → 413，响应体是 HTML，`data.message` 取不到
+
+v2.1 已经为认证材料踩过同一个坑（压缩 + 120s 超时 + 413 可读提示），
+v2.4 新增的队长申报入口没跟上，等于把坑又挖了一遍。
+
+**规则**：
+- 「选图后随 JSON 回传」的接口必须在调用处单独写 `{ timeout: 120000 }`：
+  `certificationApi.apply`、`resultSubmissionApi.create/update`、
+  `matchApi.recordGame`、`adminResultSubmissionApi.approve`。不要依赖全局 10 秒。
+- 上传前一律过 `lib/image.ts` 的 `compressDataUrl()`（长边 1600px，
+  base64 > 1.5MB 再转 JPEG 0.82）。OCR 用原图、上传用压缩图，两份分开存
+  （`screenshotBase64` / `screenshotUpload`），别为了压图牺牲识别率。
+- catch 里禁止只写 `err.response?.data?.message || "提交失败"`。
+  用 `describeUploadError()` 把 413 / 超时 / 其他状态码拆成可读提示，
+  否则线上永远分不清是网络慢还是被服务器拒绝。
+

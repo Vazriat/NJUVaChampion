@@ -380,7 +380,7 @@ export const matchApi = {
   initGames: (matchId: number, boType: number) =>
     api.post("/admin/matches/" + matchId + "/games/init", { boType }),
   recordGame: (matchId: number, gameId: number, data: Record<string, any>) =>
-    api.put("/admin/matches/" + matchId + "/games/" + gameId, data),
+    api.put("/admin/matches/" + matchId + "/games/" + gameId, data, { timeout: 120000 }),
   finalize: (matchId: number, team1Wins: number, team2Wins: number) =>
     api.post("/admin/matches/" + matchId + "/finalize", { team1Wins, team2Wins }),
   detail: (matchId: number) =>
@@ -388,9 +388,11 @@ export const matchApi = {
 };
 
 // ====== 赛果申报接口 ======
+// create/update 会把「全部小局的截图 base64」塞进同一个 body，体积是 MB 级的。
+// 全局 10 秒超时在 4G 下必然打不穿，队长申报会直接报「提交失败」，故单独放宽到 120s。
 export const resultSubmissionApi = {
-  create: (data: any) => api.post("/result-submissions", data),
-  update: (id: number, data: any) => api.put(`/result-submissions/${id}`, data),
+  create: (data: any) => api.post("/result-submissions", data, { timeout: 120000 }),
+  update: (id: number, data: any) => api.put(`/result-submissions/${id}`, data, { timeout: 120000 }),
   my: () => api.get("/result-submissions/my"),
   detail: (id: number) => api.get(`/result-submissions/${id}`),
   cancel: (id: number) => api.delete(`/result-submissions/${id}`),
@@ -400,7 +402,7 @@ export const adminResultSubmissionApi = {
   list: (params?: { status?: string; tournamentId?: number }) =>
     api.get("/admin/result-submissions", { params }),
   detail: (id: number) => api.get(`/admin/result-submissions/${id}`),
-  approve: (id: number, data: any) => api.post(`/admin/result-submissions/${id}/approve`, data),
+  approve: (id: number, data: any) => api.post(`/admin/result-submissions/${id}/approve`, data, { timeout: 120000 }),
   reject: (id: number, data: { reviewNote: string }) =>
     api.post(`/admin/result-submissions/${id}/reject`, data),
 };
